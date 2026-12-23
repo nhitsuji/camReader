@@ -113,6 +113,7 @@ function recognize(image: RgbaImage, row: (r: TextRow) => void): Promise<Extract
 // ---------- カメラアダプター ----------
 
 let stream: MediaStream | null = null;
+let camError = ""; // 直近の起動失敗の理由。報告に載せて原因を追えるようにする
 const canvas = document.createElement("canvas"); // 使い回して確保と解放の回数を減らす
 
 async function openCamera(): Promise<void> {
@@ -312,8 +313,8 @@ ui.start.onclick = async () => {
     store.set("runtime", ui.runtime.value);
     mark("カメラの起動");
     // カメラが使えなくても内蔵画像の測定はできるよう、失敗しても先へ進む
-    let camError = "";
-    try { await openCamera(); } catch (e) { camError = e instanceof Error ? e.name : String(e); ui.source.value = "doc"; }
+    camError = "";
+    try { await openCamera(); } catch (e) { camError = e instanceof Error ? `${e.name}: ${e.message}` : String(e); ui.source.value = "doc"; }
     if (!worker) { mark("モデルの読み込み"); await loadOcr(); }
     void navigator.storage?.persist?.(); // 端末内のモデルが自動削除されにくくなるよう依頼する
     void keepAwake();
@@ -399,7 +400,7 @@ function envInfo(): [string, string][] {
     ["表示形態", IS_PWA ? "ホーム画面のPWA" : "ブラウザのタブ"],
     ["実行環境", `onnxruntime-web ${ui.runtime.value}（WASM、1スレッド）`],
     ["モデル読み込み", loadMs === null ? "未実施" : `${(loadMs / 1000).toFixed(1)}秒`],
-    ["使用カメラ", t ? `${t.label || "名称なし"} ${s?.width ?? "?"}×${s?.height ?? "?"}` : "未使用"],
+    ["使用カメラ", t ? `${t.label || "名称なし"} ${s?.width ?? "?"}×${s?.height ?? "?"}` : camError ? `起動失敗（${camError}）` : "未使用"],
     ["検出の長辺", `${ui.side.value}px`],
     ["音声出力", ui.output.value === "app" ? "アプリが話す" : "スクリーンリーダーに任せる"],
     ["起動時の通信", BOOT_OFFLINE ? "圏外" : "接続あり"],
