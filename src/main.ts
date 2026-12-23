@@ -429,13 +429,17 @@ function report(): string {
     const n = ok.map((r) => r.lines);
     return `| ${k} | ${ok.length}/${v.length} | ${f(quantile(n, 0.5))}（${n.length ? Math.min(...n) : 0}–${Math.max(0, ...n)}） | ${q((r) => r.detMs)} | ${q((r) => r.recMs)} | ${f(quantile(sp, 0.5))} / ${f(quantile(sp, 0.95))} | ${head}→${tail} | ${f(quantile(m, 0.5))} | ${q((r) => r.sharp)} |`;
   });
+  // 各回の内訳。検出は行数によらず一定の仕事量なので、検出も遅くなっていれば端末側の減速（発熱など）、
+  // 認識だけなら行数や行の長さの変化と切り分けられる
+  const series = [...groups].filter(([, v]) => v[0]!.batch > 0).map(([k, v]) =>
+    `- 推移 ${k}（行数/検出ms/認識ms）: ${v.map((r) => (r.ok ? `${r.lines}/${f(r.detMs)}/${f(r.recMs)}` : "失敗")).join(", ")}`);
   const errors = [...new Set(log.runs.flatMap((r) => (r.error ? [r.error] : [])))];
   return [
     `## 段階0 測定結果（${new Date().toLocaleString("ja-JP")}）`, "",
     ...envInfo().map(([k, v]) => `- ${k}: ${v}`), "",
     "| 項目 | 判定 | 詳細 |", "|---|---|---|",
     ...judge(log, LIMIT_MS).map((v) => `| ${v.name} | ${v.state} | ${v.detail} |`), "",
-    "| 測定 | 完走 | 行数 中央（最小–最大） | 検出ms | 認識ms | 発声まで 中央/95% ms | OCR 最初5回→最後5回 ms | 一致率% | 鮮明さ |", "|---|---|---|---|---|---|---|---|---|", ...rows, "",
+    "| 測定 | 完走 | 行数 中央（最小–最大） | 検出ms | 認識ms | 発声まで 中央/95% ms | OCR 最初5回→最後5回 ms | 一致率% | 鮮明さ |", "|---|---|---|---|---|---|---|---|---|", ...rows, "", ...series,
     ...log.crashes.map((c) => `- ${c.kind === "crash" ? "強制再読み込み" : "裏での終了"}: ${c.where}`),
     ...errors.map((e) => `- エラー: ${e}`),
   ].join("\n");
