@@ -2,9 +2,10 @@
 // main.ts : 画面・カメラ・音声・記録のアダプターと、それらの組み立て
 // ============================================================
 import {
-  BATCH_SIZE, classifyExit, emptyLog, judge, matchRate, NO_TEXT, quantile, toSpeech, UNSURE,
-  type Journal, type Log, type ResumeRecord, type RgbaImage, type RunRecord, type TextRow,
+  alignRows, BATCH_SIZE, classifyExit, emptyLog, judge, matchRate, NO_TEXT, quantile, sweep, toSpeech, UNSURE,
+  type Journal, type LineScore, type Log, type ResumeRecord, type RgbaImage, type RunRecord, type TextRow,
 } from "./core.ts";
+import { SHEETS } from "./sheets.ts";
 import type { FromWorker, ToWorker } from "./worker.ts";
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -41,7 +42,8 @@ const SAMPLES: Record<string, { file: string; expected: string }> = {
 
 const ui = {
   start: $<HTMLButtonElement>("start"), read: $<HTMLButtonElement>("read"), stop: $<HTMLButtonElement>("stop"),
-  bench: $<HTMLButtonElement>("bench"), copy: $<HTMLButtonElement>("copy"), compare: $<HTMLButtonElement>("compare"), threads: $<HTMLSelectElement>("threads"), clear: $<HTMLButtonElement>("clear"),
+  bench: $<HTMLButtonElement>("bench"), copy: $<HTMLButtonElement>("copy"), compare: $<HTMLButtonElement>("compare"), acc: $<HTMLButtonElement>("acc"), accCopy: $<HTMLButtonElement>("accCopy"),
+  accClear: $<HTMLButtonElement>("accClear"), accSummary: $("accSummary"), cond: $<HTMLSelectElement>("cond"), threads: $<HTMLSelectElement>("threads"), clear: $<HTMLButtonElement>("clear"),
   source: $<HTMLSelectElement>("source"), output: $<HTMLSelectElement>("output"), runtime: $<HTMLSelectElement>("runtime"),
   side: $<HTMLSelectElement>("side"), capture: $<HTMLSelectElement>("capture"), camera: $<HTMLSelectElement>("camera"),
   video: $<HTMLVideoElement>("video"), status: $("status"), result: $("result"), live: $("live"),
@@ -285,7 +287,7 @@ let aborted = false, busy = false;
 
 function setBusy(b: boolean) {
   busy = b;
-  ui.read.disabled = ui.bench.disabled = ui.compare.disabled = b || !worker;
+  ui.read.disabled = ui.bench.disabled = ui.compare.disabled = ui.acc.disabled = b || !worker;
   ui.stop.disabled = !b;
   ui.runtime.disabled = ui.threads.disabled = !!worker; // 実行環境は起動後に差し替えられない
 }
@@ -454,6 +456,99 @@ ui.compare.onclick = async () => {
   say(msg); setBusy(false);
 };
 
+// ---------- 実物の精度 ----------
+
+/** 1 回の撮影の採点結果 */
+interface Shot { sheet: string; cond: string; cfg: string; lines: LineScore[]; extra: number; sharp: number }
+const accKey = `accuracy:${mode}`;
+let shots: Shot[] = store.get(accKey, []);
+const mean = (v: number[]) => (v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN);
+const pct = (v: number, d = 1) => (Number.isFinite(v) ? `${(v * 100).toFixed(d)}%` : "–");
+/** 文字の一致率。見つけられなかった行は 0% として数える */
+const rateOf = (l: LineScore[]) => mean(l.map((x) => x.rate ?? 0));
+
+/** 読み取った行に最も合うシートで採点する。どれにも合わなければ null */
+function grade(rows: TextRow[]): { sheet: string; lines: LineScore[]; extra: number } | null {
+  const all = SHEETS.map((s) => {
+    const { lines, extra } = alignRows([s.title, ...s.lines.map((l) => l.text)], rows);
+    return { sheet: s.id, lines: lines.slice(1), extra }; // 1 行目の題名は見分けるためのもので、採点しない
+  });
+  const top = all.reduce((a, b) => (rateOf(b.lines) > rateOf(a.lines) ? b : a));
+  return top.lines.filter((l) => l.rate !== null).length >= 3 ? top : null;
+}
+
+ui.acc.onclick = async () => {
+  if (busy) return;
+  aborted = false; setBusy(true);
+  speechSynthesis.cancel();
+  const cond = ui.cond.value, got: Shot[] = [];
+  let msg = "";
+  try {
+    for (let i = 0; i < 3 && !aborted; i++) {
+      say(`${cond}の条件で撮影中（${i + 1}/3）。動かさないでください。`);
+      mark("精度の測定");
+      const img = await grab();
+      const sharp = sharpness(img);
+      const { rows } = await recognize(img, () => {});
+      if (aborted) break;
+      renderRows(rows);
+      const g = grade(rows);
+      if (!g) throw new Error("評価シートを見分けられません。全体が写っているか確認してください。この回は記録しません");
+      got.push({ ...g, cond, cfg: `${cfgName()} ${canvas.width}×${canvas.height}`, sharp });
+      await sleep(300);
+    }
+    // 途中でやめた分は回数が揃わないため記録しない
+    if (got.length === 3) {
+      shots.push(...got); store.set(accKey, shots);
+      const lines = got.flatMap((s) => s.lines);
+      // 端の行が 3 回とも読めないときは、紙が画面からはみ出している疑いがある
+      const cut = [0, -1].some((i) => got.every((s) => s.lines.at(i)!.rate === null));
+      msg = `${cut ? "上端か下端の行が読めていません。はみ出していないか確認してください。" : ""}シート${got[0]!.sheet}、${cond}。文字の一致率 ${pct(rateOf(lines), 0)}、未検出 ${lines.filter((l) => l.rate === null).length}行。記録しました。`;
+    } else msg = "中断したため、記録しませんでした。";
+  } catch (e) { msg = e instanceof Error ? e.message : String(e); }
+  unmark(); say(msg); renderAcc(); setBusy(false);
+  if (ui.output.value === "app" && !aborted) void speak(msg);
+};
+
+function renderAcc() {
+  const keys = [...new Set(shots.map((s) => `${s.sheet}・${s.cond}`))];
+  ui.accSummary.textContent = keys.length ? `測定済み: ${keys.join("、")}（計${shots.length}回）` : "まだ測定していません。";
+}
+
+/** 精度の報告。シートの内容は公開しているものなので、誤読した文字列も載せる */
+function accReport(): string {
+  const table = (head: string, rows: string[]) => [`| ${head} |`, `|${head.split("|").map(() => "---").join("|")}|`, ...rows, ""];
+  const kinds = SHEETS.flatMap((s) => [...new Set(s.lines.map((l) => l.kind))].map((k) => ({ s, k })));
+  const conds = [...new Set(shots.map((s) => s.cond))];
+  const pick = (s: (typeof SHEETS)[number], k: string, c: string) =>
+    shots.filter((x) => x.sheet === s.id && x.cond === c).flatMap((x) => x.lines.filter((_, i) => s.lines[i]?.kind === k));
+  const sheetRows = SHEETS.flatMap((s) => conds.flatMap((c) => {
+    const v = shots.filter((x) => x.sheet === s.id && x.cond === c), l = v.flatMap((x) => x.lines);
+    if (!v.length) return [];
+    return [`| ${s.id} | ${c} | ${v.length} | ${pct(rateOf(l))} | ${pct(l.filter((x) => x.rate === 1).length / l.length)} | ${l.filter((x) => x.rate === null).length}/${l.length} | ${v.reduce((a, x) => a + x.extra, 0)} | ${quantile(v.map((x) => x.sharp), 0.5)} |`];
+  }));
+  // 誤読の一覧。同じ誤りは回数にまとめ、警告できなかったものを先に並べる
+  const bad = new Map<string, { n: number; s: number }>();
+  for (const x of shots) x.lines.forEach((l, i) => {
+    if (l.rate === null || l.rate === 1) return;
+    const k = `${x.cond} / ${SHEETS.find((s) => s.id === x.sheet)?.lines[i]?.text} → ${l.got}`, o = bad.get(k);
+    bad.set(k, { n: (o?.n ?? 0) + 1, s: Math.max(o?.s ?? 0, l.score) });
+  });
+  return [
+    `## 実物の精度（${new Date().toLocaleString("ja-JP")}）`, "",
+    ...envInfo().map(([k, v]) => `- ${k}: ${v}`), `- 測定時の設定: ${[...new Set(shots.map((s) => s.cfg))].join("、")}`, "",
+    ...table("シート | 条件 | 回数 | 文字一致率 | 完全一致の行 | 未検出 | 余分な行 | 鮮明さ", sheetRows),
+    ...table(`種類別の文字一致率 | ${conds.join(" | ")}`, kinds.map(({ s, k }) => `| ${s.id} ${k} | ${conds.map((c) => pct(rateOf(pick(s, k, c)))).join(" | ")} |`)),
+    ...table("警告の閾値 | 誤読の見逃し | 正しい行への過剰警告", sweep(shots.flatMap((s) => s.lines), [0.8, 0.85, 0.9, 0.95, 0.97, 0.99])
+      .map((r) => `| ${r.th} | ${r.missed}/${r.wrong} | ${r.alarmed}/${r.right} |`)),
+    "誤読の例（自信度の高い順、最大30件）", "",
+    ...[...bad].sort((a, b) => b[1].s - a[1].s).slice(0, 30).map(([k, v]) => `- ${k}（自信度 ${v.s.toFixed(2)}、${v.n}回）`),
+  ].join("\n");
+}
+ui.accClear.onclick = () => {
+  if (confirm("精度の記録をすべて消去します。元に戻せません。")) { shots = []; store.set(accKey, shots); renderAcc(); say("精度の記録を消去しました。"); }
+};
+
 ui.stop.onclick = () => { aborted = true; speechSynthesis.cancel(); };
 ui.camera.onchange = ui.capture.onchange = () => {
   if (stream) openCamera().catch((e) => say(`カメラを切り替えられません: ${e.name}`));
@@ -549,13 +644,14 @@ function report(): string {
     ...errors.map((e) => `- エラー: ${e}`),
   ].join("\n");
 }
-ui.copy.onclick = async () => {
-  const t = report();
+async function copyText(t: string) {
   try { await navigator.clipboard.writeText(t); say("測定結果をコピーしました。"); }
   catch { ui.report.hidden = false; ui.report.value = t; ui.report.focus(); ui.report.select(); say("自動でコピーできないため、下の欄に表示しました。"); }
-};
+}
+ui.copy.onclick = () => copyText(report());
+ui.accCopy.onclick = () => copyText(accReport());
 
-renderVerdict(); renderEnv(); setBusy(false);
+renderVerdict(); renderEnv(); renderAcc(); setBusy(false);
 // 2 回目以降に圏外でも起動できるよう、画面の部品を保存する
 if ("serviceWorker" in navigator) navigator.serviceWorker.register(`${BASE}sw.js`).then(async () => {
   await navigator.serviceWorker.ready;

@@ -68,6 +68,19 @@ test("一致率", () => {
   assert.equal(c.matchRate("保存:1", "保 存：１"), 1); near(c.matchRate("1234", "1284"), .75, 1e-9); assert.equal(c.matchRate("ab", ""), 0);
 });
 
+test("採点: 順序を保って対応付け、未検出と余分な行を数える", () => {
+  const row = (text: string, score = 1): c.TextRow => ({ text, score });
+  const r = c.alignRows(["128", "83", "36.5", "保存、必要。"], [row("雑音ノイズ"), row("123", .9), row("36.5"), row("保存,必要.")]);
+  assert.deepEqual(r.lines.map((l) => l.rate === null ? null : Math.round(l.rate * 100)), [67, null, 100, 100]);
+  assert.equal(r.extra, 1);
+  assert.deepEqual(c.alignRows(["あ"], []), { lines: [{ rate: null, score: 0, got: "" }], extra: 0 });
+});
+
+test("閾値の比較: 見逃しと過剰警告", () => {
+  const l = (rate: number | null, score: number): c.LineScore => ({ rate, score, got: "" });
+  assert.deepEqual(c.sweep([l(.5, .9), l(.5, .7), l(1, .8), l(1, .99), l(null, 0)], [.85]), [{ th: .85, wrong: 2, missed: 1, right: 2, alarmed: 1 }]);
+});
+
 test("前回の終了の分類", () => {
   assert.equal(c.classifyExit(null), null);
   assert.equal(c.classifyExit({ where: "x", batch: 1, hidden: false })!.kind, "crash");

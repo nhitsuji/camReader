@@ -62,6 +62,16 @@
     <label>実行環境（開始前だけ変更可）<select id="runtime"><option value="1.20.1">onnxruntime-web 1.20.1（標準）</option><option value="1.31.1">onnxruntime-web 1.31.1（比較用）</option></select></label>
   </details>
 
+  <h2>実物の精度</h2>
+  <p>印刷した<a href="./assets/evaluation-sheets.pdf">評価シート</a>の全体を写して測ります。A〜Cは自動で見分けます。</p>
+  <label>撮影の条件<select id="cond"><option>標準</option><option>傾き</option><option>暗い</option><option>遠い</option></select></label>
+  <div class="row">
+    <button id="acc" class="main wide" disabled>評価シートを3回読む</button>
+    <button id="accCopy">精度の結果をコピー</button>
+    <button id="accClear">精度の記録を消去</button>
+  </div>
+  <p id="accSummary"></p>
+
   <h2>判定（基準は仮の目安）</h2>
   <table><thead class="sr"><tr><th scope="col">項目</th><th scope="col">判定</th><th scope="col">詳細</th></tr></thead><tbody id="verdict"></tbody></table>
   <div class="row" style="margin-top:1rem">

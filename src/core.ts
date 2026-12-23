@@ -248,10 +248,14 @@ export const UNSURE = 0.85;
 export const toSpeech = (r: TextRow): string => (r.score < UNSURE ? `不確かです。${r.text}` : r.text);
 export const NO_TEXT = "文字が見つかりませんでした。";
 
-/** 文字の一致率（編集距離から算出。空白は無視） */
+/** 読み上げの意味に影響しない表記の差（全角と半角、空白、句読点の字形）を揃える */
+export const normalize = (s: string): string =>
+  s.normalize("NFKC").replace(/\s/g, "").replace(/、/g, ",").replace(/。/g, ".").replace(/[‐‑–—−]/g, "-").replace(/[·•･]/g, "・");
+
+/** 文字の一致率（編集距離から算出。表記の差は無視） */
 export function matchRate(expected: string, actual: string): number {
-  const a = [...expected.normalize("NFKC").replace(/\s/g, "")];
-  const b = [...actual.normalize("NFKC").replace(/\s/g, "")];
+  const a = [...normalize(expected)];
+  const b = [...normalize(actual)];
   if (!a.length) return b.length ? 0 : 1;
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {
@@ -262,6 +266,43 @@ export function matchRate(expected: string, actual: string): number {
     prev = cur;
   }
   return Math.max(0, 1 - prev[b.length]! / a.length);
+}
+
+// ---------- 評価シートの採点 ----------
+
+/** 正解 1 行の採点結果。rate が null なら、その行を見つけられなかった */
+export interface LineScore { rate: number | null; score: number; got: string }
+
+/**
+ * 正解の行と読み取った行を、上からの順序を保ったまま対応付ける（一致率の合計が最大になる組み合わせ）。
+ * 戻り値の extra は、どの正解にも対応しない余分な行の数。
+ */
+export function alignRows(expected: string[], rows: TextRow[]): { lines: LineScore[]; extra: number } {
+  const n = expected.length, m = rows.length;
+  const rate = expected.map((e) => rows.map((r) => matchRate(e, r.text)));
+  // best[i][j]: 正解 i 行目以降と、読み取り j 行目以降で得られる最大の合計
+  const best = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
+  const use = (i: number, j: number) => (rate[i]![j]! >= 0.3 ? rate[i]![j]! + best[i + 1]![j + 1]! : -1); // 似ていない行は対応付けない
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) best[i]![j] = Math.max(best[i + 1]![j]!, best[i]![j + 1]!, use(i, j));
+  const lines: LineScore[] = expected.map(() => ({ rate: null, score: 0, got: "" }));
+  let i = 0, j = 0, used = 0;
+  while (i < n && j < m) {
+    if (use(i, j) >= 0 && best[i]![j] === use(i, j)) { lines[i] = { rate: rate[i]![j]!, score: rows[j]!.score, got: rows[j]!.text }; used++; i++; j++; }
+    else if (best[i]![j] === best[i + 1]![j]) i++;
+    else j++;
+  }
+  return { lines, extra: m - used };
+}
+
+/** 警告の閾値ごとの、誤読の見逃しと過剰な警告 */
+export interface Sweep { th: number; wrong: number; missed: number; right: number; alarmed: number }
+export function sweep(lines: LineScore[], ths: number[]): Sweep[] {
+  const read = lines.filter((l) => l.rate !== null);
+  const wrong = read.filter((l) => l.rate! < 1), right = read.filter((l) => l.rate === 1);
+  return ths.map((th) => ({
+    th, wrong: wrong.length, missed: wrong.filter((l) => l.score >= th).length, // 誤読なのに警告しなかった
+    right: right.length, alarmed: right.filter((l) => l.score < th).length,     // 正しいのに警告した
+  }));
 }
 
 // ---------- 計測結果の集計 ----------
