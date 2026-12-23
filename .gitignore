@@ -1,0 +1,5 @@
+node_modules/
+dist/
+/static/*
+!/static/index.html
+!/static/sw.js

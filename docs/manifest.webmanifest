@@ -1,0 +1,1 @@
+{"name":"文字読み上げ 段階0検証","short_name":"読み上げ検証","lang":"ja","id":"./","start_url":"./","scope":"./","display":"standalone","background_color":"#123456","theme_color":"#123456","icons":[{"src":"icon-192.png","sizes":"192x192","type":"image/png"},{"src":"icon-512.png","sizes":"512x512","type":"image/png"}]}

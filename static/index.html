@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>文字読み上げ 段階0検証</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icon-192.png">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<meta name="apple-mobile-web-app-title" content="読み上げ検証">
+<meta name="theme-color" content="#123456">
+<style>
+  :root { color-scheme: light dark; --bg:#fff; --fg:#111; --sub:#4a4a4a; --line:#767676; --main:#123456; --on:#fff; --ok:#0a6b2d; --ng:#b00020; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#101418; --fg:#f4f4f4; --sub:#c4c8cc; --line:#8a9096; --main:#ffd54a; --on:#111; --ok:#7be09a; --ng:#ff9a9a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:1.0625rem/1.6 system-ui, sans-serif; }
+  main { max-width:40rem; margin:auto; padding:max(1rem, env(safe-area-inset-top)) 1rem max(2rem, env(safe-area-inset-bottom)); }
+  h1 { font-size:1.25rem; margin:0 0 .5rem; } h2 { font-size:1.125rem; margin:1.75rem 0 .5rem; }
+  video { display:block; width:100%; height:30vh; object-fit:contain; background:#000; border-radius:.5rem; }
+  #status { min-height:3.2em; margin:.75rem 0; font-weight:600; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:.75rem; }
+  button { min-height:3.5rem; padding:.5rem 1rem; font:inherit; font-weight:700; border:2px solid var(--main); border-radius:.5rem; background:var(--bg); color:var(--fg); }
+  button.main { background:var(--main); color:var(--on); } .wide { grid-column:1/-1; }
+  button:disabled { border-color:var(--line); background:transparent; color:var(--sub); opacity:.65; }
+  :focus-visible { outline:4px solid #e8710a; outline-offset:2px; }
+  label { display:block; margin:.75rem 0; } select { display:block; width:100%; min-height:3rem; font:inherit; }
+  summary { min-height:3rem; padding:.6rem 0; font-weight:700; cursor:pointer; }
+  #result { padding-left:1.5rem; font-size:1.25rem; overflow-wrap:anywhere; } #result strong { color:var(--ng); font-size:1rem; }
+  table { width:100%; border-collapse:collapse; } th,td { text-align:left; vertical-align:top; padding:.5rem .4rem; border-bottom:1px solid var(--line); font-size:1rem; }
+  th { font-weight:400; } [data-state] { font-weight:700; white-space:nowrap; } [data-state="合格"] { color:var(--ok); } [data-state="不合格"] { color:var(--ng); }
+  dt { font-weight:700; } dd { margin:0 0 .5rem; overflow-wrap:anywhere; color:var(--sub); }
+  textarea { width:100%; height:12rem; margin-top:.75rem; font:.875rem/1.4 ui-monospace, monospace; }
+  .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:pre-line; }
+</style>
+</head>
+<body>
+<main>
+  <h1>文字読み上げ 段階0検証</h1>
+  <video id="video" playsinline muted autoplay aria-hidden="true"></video>
+  <p id="status">「開始」を押すと、カメラとモデルを準備します。初回は約45MBを取得します。</p>
+  <div class="row">
+    <button id="start" class="main wide">開始</button>
+    <button id="read" class="main wide" disabled>読み取る</button>
+    <button id="bench" disabled>30回連続で測定</button>
+    <button id="stop" disabled>停止</button>
+  </div>
+  <!-- スクリーンリーダー向けの通知領域。「任せる」を選んだときだけ書き込む -->
+  <div id="live" class="sr" role="status" aria-live="assertive"></div>
+
+  <h2>読み取り結果</h2>
+  <ol id="result"></ol>
+
+  <details>
+    <summary>設定</summary>
+    <label>読み取る対象<select id="source"><option value="camera">カメラ</option><option value="doc">内蔵画像（書類とラベル）</option><option value="digits">内蔵画像（数値表示）</option></select></label>
+    <label>音声の出し方<select id="output"><option value="app">アプリが話す</option><option value="reader">スクリーンリーダーに任せる</option></select></label>
+    <label>カメラ<select id="camera"><option value="">自動（背面）</option></select></label>
+    <label>撮影の大きさ<select id="capture"><option value="1920x1080">1920×1080</option><option value="1280x720">1280×720</option><option value="3840x2160">3840×2160</option></select></label>
+    <label>文字検出の長辺<select id="side"><option value="640">640px（速い）</option><option value="960" selected>960px（標準）</option><option value="1280">1280px（細かい文字）</option></select></label>
+    <label>実行環境（開始前だけ変更可）<select id="runtime"><option value="1.20.1">onnxruntime-web 1.20.1（標準）</option><option value="1.31.1">onnxruntime-web 1.31.1（比較用）</option></select></label>
+  </details>
+
+  <h2>判定（基準は仮の目安）</h2>
+  <table><thead class="sr"><tr><th scope="col">項目</th><th scope="col">判定</th><th scope="col">詳細</th></tr></thead><tbody id="verdict"></tbody></table>
+  <div class="row" style="margin-top:1rem">
+    <button id="copy">結果をコピー</button>
+    <button id="clear">記録を消去</button>
+  </div>
+  <textarea id="report" aria-label="測定結果" readonly hidden></textarea>
+  <details><summary>環境</summary><dl id="env"></dl></details>
+</main>
+<script type="module" src="./main.js"></script>
+</body>
+</html>
