@@ -43,6 +43,7 @@
     <button id="read" class="main wide" disabled>読み取る</button>
     <button id="bench" disabled>30回連続で測定</button>
     <button id="stop" disabled>停止</button>
+    <button id="compare" class="wide" disabled>速い設定を自動で探す（約2分）</button>
   </div>
   <!-- スクリーンリーダー向けの通知領域。「任せる」を選んだときだけ書き込む -->
   <div id="live" class="sr" role="status" aria-live="assertive"></div>
@@ -57,6 +58,7 @@
     <label>カメラ<select id="camera"><option value="">自動（背面）</option></select></label>
     <label>撮影の大きさ<select id="capture"><option value="1920x1080">1920×1080</option><option value="1280x720">1280×720</option><option value="3840x2160">3840×2160</option></select></label>
     <label>文字検出の長辺<select id="side"><option value="640">640px（速い）</option><option value="960" selected>960px（標準）</option><option value="1280">1280px（細かい文字）</option></select></label>
+    <label>スレッド数（開始前だけ変更可）<select id="threads"><option value="1">1（標準）</option><option value="2">2</option><option value="4">4</option></select></label>
     <label>実行環境（開始前だけ変更可）<select id="runtime"><option value="1.20.1">onnxruntime-web 1.20.1（標準）</option><option value="1.31.1">onnxruntime-web 1.31.1（比較用）</option></select></label>
   </details>
 

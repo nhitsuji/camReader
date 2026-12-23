@@ -19,7 +19,7 @@ interface Ort {
 }
 
 export type ToWorker =
-  | { type: "init"; base: string; runtime: string }
+  | { type: "init"; base: string; runtime: string; threads: number }
   | { type: "ocr"; id: number; image: RgbaImage; maxSide: number };
 export type FromWorker =
   | { type: "progress"; loaded: number; total: number; label: string }
@@ -57,14 +57,14 @@ async function asset(url: string, label: string): Promise<ArrayBuffer> {
   return blob.arrayBuffer();
 }
 
-async function init(base: string, runtime: string): Promise<void> {
+async function init(base: string, runtime: string, threads: number): Promise<void> {
   const t0 = performance.now();
   const dir = `${base}ort-${runtime}/`;
   ort = (await import(/* @vite-ignore */ `${dir}ort.wasm.min.mjs`)) as unknown as Ort;
   // WebGPU を含まない通常の WASM 版を明示する（iOS のメモリ異常の報告を避けるため）
   ort.env.wasm.wasmPaths = { mjs: `${dir}ort-wasm-simd-threaded.mjs`, wasm: `${dir}ort-wasm-simd-threaded.wasm` };
   ort.env.wasm.wasmBinary = await asset(`${dir}ort-wasm-simd-threaded.wasm`, "実行環境");
-  ort.env.wasm.numThreads = 1; // GitHub Pages では COOP/COEP を設定できず、複数スレッドを使えない
+  ort.env.wasm.numThreads = self.crossOriginIsolated ? threads : 1; // 複数スレッドには COOP/COEP（sw.js が付与）が必須
   ort.env.wasm.proxy = false;  // すでに Worker の中にいる
   // 形状が毎回変わるため、形状ごとの割り当て計画を保持させず、メモリの増加を抑える
   const opt = { executionProviders: ["wasm"], graphOptimizationLevel: "all", enableMemPattern: false };
@@ -108,7 +108,7 @@ async function ocr(id: number, image: RgbaImage, maxSide: number): Promise<void>
 self.onmessage = async (e: MessageEvent<ToWorker>) => {
   const m = e.data;
   try {
-    if (m.type === "init") await init(m.base, m.runtime);
+    if (m.type === "init") await init(m.base, m.runtime, m.threads);
     else await ocr(m.id, m.image, m.maxSide);
   } catch (err) {
     post({ type: "error", id: m.type === "ocr" ? m.id : null, message: err instanceof Error ? err.message : String(err) });

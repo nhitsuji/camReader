@@ -27,6 +27,7 @@ let bootOffline: boolean | null = null; // 起動直後の確認結果。null �
 let nowOffline = !navigator.onLine;     // 直近の確認結果
 const bootProbe = isOffline().then((v) => { bootOffline = nowOffline = v; renderEnv(); });
 const LIMIT_MS = IS_IOS ? 3000 : 1500;
+const CAN_THREAD = self.crossOriginIsolated === true; // 複数スレッドを使える状態か
 const VERSION = 2; // 計測方式の版。測り方を変えたら上げ、古い記録と混ぜずに集計する
 
 /** 内蔵画像と、その正解 */
@@ -40,7 +41,7 @@ const SAMPLES: Record<string, { file: string; expected: string }> = {
 
 const ui = {
   start: $<HTMLButtonElement>("start"), read: $<HTMLButtonElement>("read"), stop: $<HTMLButtonElement>("stop"),
-  bench: $<HTMLButtonElement>("bench"), copy: $<HTMLButtonElement>("copy"), clear: $<HTMLButtonElement>("clear"),
+  bench: $<HTMLButtonElement>("bench"), copy: $<HTMLButtonElement>("copy"), compare: $<HTMLButtonElement>("compare"), threads: $<HTMLSelectElement>("threads"), clear: $<HTMLButtonElement>("clear"),
   source: $<HTMLSelectElement>("source"), output: $<HTMLSelectElement>("output"), runtime: $<HTMLSelectElement>("runtime"),
   side: $<HTMLSelectElement>("side"), capture: $<HTMLSelectElement>("capture"), camera: $<HTMLSelectElement>("camera"),
   video: $<HTMLVideoElement>("video"), status: $("status"), result: $("result"), live: $("live"),
@@ -60,6 +61,10 @@ const store = {
 };
 const mode = IS_PWA ? "pwa" : "tab";
 ui.runtime.value = store.get("runtime", "1.20.1");
+ui.threads.value = store.get("threads", "1");
+ui.side.value = store.get("side", "960");
+const threads = () => (CAN_THREAD ? Number(ui.threads.value) : 1);
+const cfgName = () => `${threads()}スレッド ${ui.side.value}px`;
 const logKey = () => `log:${mode}:${ui.runtime.value}`;
 const journalKey = `journal:${mode}`;
 let log: Log = store.get(logKey(), emptyLog());
@@ -108,7 +113,7 @@ function loadOcr(): Promise<void> {
       else if (m.id === null) ng(new Error(m.message));
       else { waiting.get(m.id)?.ng(new Error(m.message)); waiting.delete(m.id); }
     };
-    worker.postMessage({ type: "init", base: BASE, runtime: ui.runtime.value } satisfies ToWorker);
+    worker.postMessage({ type: "init", base: BASE, runtime: ui.runtime.value, threads: threads() } satisfies ToWorker);
   });
 }
 
@@ -275,15 +280,15 @@ let aborted = false, busy = false;
 
 function setBusy(b: boolean) {
   busy = b;
-  ui.read.disabled = ui.bench.disabled = b || !worker;
+  ui.read.disabled = ui.bench.disabled = ui.compare.disabled = b || !worker;
   ui.stop.disabled = !b;
-  ui.runtime.disabled = !!worker; // 実行環境は起動後に差し替えられない
+  ui.runtime.disabled = ui.threads.disabled = !!worker; // 実行環境は起動後に差し替えられない
 }
 
 async function readOnce(batch: number, label: string): Promise<RunRecord> {
   const src = ui.source.value;
   const base = {
-    ver: VERSION, batch, source: src, detMs: 0, recMs: 0, ocrMs: 0, speakMs: null, lines: 0, score: 0, match: null, sharp: 0,
+    ver: VERSION, cfg: cfgName(), batch, source: src, detMs: 0, recMs: 0, ocrMs: 0, speakMs: null, lines: 0, score: 0, match: null, sharp: 0,
     bootOffline: bootOffline ?? !navigator.onLine, offline: nowOffline,
   };
   const t0 = performance.now();
@@ -322,7 +327,7 @@ ui.start.onclick = async () => {
   // iOS では操作の直後に一度発声しておかないと、以後の読み上げが無音になる。await より前に呼ぶこと
   if (ui.output.value === "app") void speak("準備します。");
   try {
-    store.set("runtime", ui.runtime.value);
+    store.set("runtime", ui.runtime.value); store.set("threads", ui.threads.value); store.set("side", ui.side.value);
     mark("カメラの起動");
     // カメラが使えなくても内蔵画像の測定はできるよう、失敗しても先へ進む
     camError = "";
@@ -374,6 +379,76 @@ ui.bench.onclick = async () => {
   say(i === BATCH_SIZE ? "連続測定が終わりました。結果をコピーできます。" : `${i} 回で中断しました。合否には ${BATCH_SIZE} 回の完走が必要です。`);
   setBusy(false);
 };
+// ---------- 設定の比較 ----------
+
+interface Trial { name: string; first: number; det: number; total: number; match: number }
+
+/** 1 つの設定で内蔵画像を読み、最初の 1 回（準備運動）を除いた 3 回の中央値を返す。発声は行わない */
+async function trial(runtime: string, th: string, side: string): Promise<Trial> {
+  worker?.terminate(); worker = null; waiting.clear();
+  ui.runtime.value = runtime; ui.threads.value = th; ui.side.value = side;
+  await loadOcr();
+  const firsts: number[] = [], dets: number[] = [], totals: number[] = [];
+  let match = 0;
+  for (let i = 0; i < 4 && !aborted; i++) {
+    const img = await grab();
+    const t0 = performance.now();
+    let first = 0;
+    const r = await recognize(img, () => { first ||= performance.now() - t0; }); // 1 行目が読めた時刻＝話し始められる時刻
+    if (i === 0) continue;
+    firsts.push(first); dets.push(r.detMs); totals.push(performance.now() - t0);
+    match = matchRate(SAMPLES.doc!.expected, r.rows.map((x) => x.text).join(""));
+  }
+  const m = (v: number[]) => quantile(v, 0.5) ?? NaN;
+  return { name: `${cfgName()} / ${runtime}`, first: m(firsts), det: m(dets), total: m(totals), match };
+}
+
+ui.compare.onclick = async () => {
+  if (busy) return;
+  aborted = false; setBusy(true);
+  speechSynthesis.cancel();
+  const before = { runtime: ui.runtime.value, threads: ui.threads.value, side: ui.side.value, source: ui.source.value };
+  ui.source.value = "doc"; // 毎回同じ内容で比べる
+  const done: Trial[] = [];
+  let best = before.threads;
+  const go = async (runtime: string, th: string, side: string) => {
+    if (aborted) return null;
+    say(`設定を比較中（${done.length + 1}件目）: ${CAN_THREAD ? th : 1}スレッド ${side}px / ${runtime}`);
+    mark("設定の比較");
+    const t = await trial(runtime, th, side);
+    if (aborted) return null;
+    done.push(t);
+    return t;
+  };
+  let msg = "比較を中断しました。";
+  try {
+    // まず 960px でスレッド数を選び、その数で他の条件を試す
+    let top = Infinity;
+    for (const th of CAN_THREAD ? ["1", "2", "4"] : ["1"]) {
+      const t = await go("1.20.1", th, "960");
+      if (t && t.first < top) { top = t.first; best = th; }
+    }
+    await go("1.20.1", best, "640");
+    await go("1.31.1", best, "960").catch(() => null); // 圏外などで取得できなくても、他の結果は活かす
+    await go("1.20.1", "1", "960"); // 最初と同じ設定に戻し、発熱による減速の影響を見る
+    if (!aborted) {
+      store.set(`compare:${mode}`, done); store.set("threads", best); store.set("side", "960"); store.set("runtime", "1.20.1");
+      msg = `比較が終わりました。${best}スレッドに設定しました。数分休ませてから30回測定してください。`;
+    }
+  } catch (e) { msg = `比較に失敗しました: ${e instanceof Error ? e.message : e}`; }
+  // 選ばれた設定（中断や失敗のときは元の設定）で OCR を起動し直す
+  const ok = msg.startsWith("比較が終わり");
+  const stopped = aborted; aborted = false;
+  ui.runtime.value = ok ? "1.20.1" : before.runtime; ui.threads.value = ok ? best : before.threads; ui.side.value = ok ? "960" : before.side;
+  ui.source.value = before.source;
+  worker?.terminate(); worker = null; waiting.clear();
+  try { await loadOcr(); } catch (e) { msg += ` OCR を再起動できません: ${e instanceof Error ? e.message : e}`; ui.start.disabled = false; }
+  aborted = stopped;
+  unmark();
+  log = store.get(logKey(), emptyLog()); renderVerdict(); renderEnv();
+  say(msg); setBusy(false);
+};
+
 ui.stop.onclick = () => { aborted = true; speechSynthesis.cancel(); };
 ui.camera.onchange = ui.capture.onchange = () => {
   if (stream) openCamera().catch((e) => say(`カメラを切り替えられません: ${e.name}`));
@@ -413,7 +488,7 @@ function envInfo(): [string, string][] {
   return [
     ["計測方式の版", String(VERSION)],
     ["表示形態", IS_PWA ? "ホーム画面のPWA" : "ブラウザのタブ"],
-    ["実行環境", `onnxruntime-web ${ui.runtime.value}（WASM、1スレッド）`],
+    ["実行環境", `onnxruntime-web ${ui.runtime.value}（WASM、${threads()}スレッド）`],
     ["モデル読み込み", loadMs === null ? "未実施" : `${(loadMs / 1000).toFixed(1)}秒`],
     ["使用カメラ", t ? `${t.label || "名称なし"} ${s?.width ?? "?"}×${s?.height ?? "?"}` : camError ? `起動失敗（${camError}）` : "未使用"],
     ["検出の長辺", `${ui.side.value}px`],
@@ -434,7 +509,7 @@ function renderEnv() {
 function report(): string {
   const f = (v: number | null, d = 0) => (v === null ? "–" : v.toFixed(d));
   const groups = new Map<string, RunRecord[]>();
-  for (const r of log.runs) { const k = `${r.batch ? `連続${r.batch}` : "単発"} / ${r.source} / 版${r.ver ?? 1}`; groups.set(k, [...(groups.get(k) ?? []), r]); }
+  for (const r of log.runs) { const k = `${r.batch ? `連続${r.batch}` : "単発"} / ${r.source} / 版${r.ver ?? 1} / ${r.cfg ?? "1スレッド"}`; groups.set(k, [...(groups.get(k) ?? []), r]); }
   const rows = [...groups].map(([k, v]) => {
     const ok = v.filter((r) => r.ok), q = (g: (r: RunRecord) => number) => f(quantile(ok.map(g), 0.5));
     const sp = ok.flatMap((r) => (r.speakMs === null ? [] : [r.speakMs]));
@@ -453,6 +528,9 @@ function report(): string {
   const singles = log.runs.filter((r) => !r.batch).map((r) =>
     `${r.source}/${r.ok ? `${r.lines}行/${f(r.ocrMs)}ms` : "失敗"}/起動時${net(r.bootOffline)}/読取時${net(r.offline)}`);
   if (singles.length) series.push(`- 単発の内訳: ${singles.join(", ")}`);
+  const cmp = store.get<Trial[]>(`compare:${mode}`, []);
+  if (cmp.length) series.push("", "| 設定の比較（内蔵画像7行） | 1行目まで ms | 検出 ms | 全体 ms | 一致率% |", "|---|---|---|---|---|",
+    ...cmp.map((t) => `| ${t.name} | ${f(t.first)} | ${f(t.det)} | ${f(t.total)} | ${f(t.match * 100)} |`), "");
   const errors = [...new Set(log.runs.flatMap((r) => (r.error ? [r.error] : [])))];
   return [
     `## 段階0 測定結果（${new Date().toLocaleString("ja-JP")}）`, "",
@@ -472,4 +550,10 @@ ui.copy.onclick = async () => {
 
 renderVerdict(); renderEnv(); setBusy(false);
 // 2 回目以降に圏外でも起動できるよう、画面の部品を保存する
-if ("serviceWorker" in navigator) navigator.serviceWorker.register(`${BASE}sw.js`).catch((e) => say(`オフライン用の登録に失敗しました: ${e.message}`));
+if ("serviceWorker" in navigator) navigator.serviceWorker.register(`${BASE}sw.js`).then(async () => {
+  await navigator.serviceWorker.ready;
+  // 初回の表示には COOP/COEP が付いていない。操作が始まる前に 1 度だけ読み直して、複数スレッドを使えるようにする
+  if (IS_IOS || CAN_THREAD || ui.start.disabled || sessionStorage.getItem("isolated")) return;
+  sessionStorage.setItem("isolated", "1");
+  location.reload();
+}).catch((e) => say(`オフライン用の登録に失敗しました: ${e.message}`));

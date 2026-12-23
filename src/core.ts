@@ -278,6 +278,7 @@ export interface RunRecord {
   bootOffline: boolean;   // 圏外の状態でアプリを起動したか
   offline: boolean;       // 読み取り時に圏外だったか
   ver?: number;           // 計測方式の版。1（省略）: 全行の認識後に発声、2: 1 行目の認識後に発声
+  cfg?: string;           // スレッド数と検出の長辺。設定の違う記録を混ぜずに集計する
   error?: string;
 }
 export interface ResumeRecord { result: "natural" | "restarted" | "failed"; ms: number }

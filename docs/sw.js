@@ -1,7 +1,18 @@
 // オフライン起動用の Service Worker。
 // 画面の部品だけを扱う。大きなモデルは worker.ts が別のキャッシュ（reader-assets-*）で管理する。
-const SHELL = "reader-shell-a16834da8e01"; // ビルド時に内容のハッシュへ置き換わる
+const SHELL = "reader-shell-fe74633ca842"; // ビルド時に内容のハッシュへ置き換わる
 const FILES = ["./","./main.js","./worker.js","./manifest.webmanifest","./icon-192.png","./assets/sample-doc.png","./assets/sample-digits.png","./ort-1.20.1/ort.wasm.min.mjs","./ort-1.20.1/ort-wasm-simd-threaded.mjs","./ort-1.31.1/ort.wasm.min.mjs","./ort-1.31.1/ort-wasm-simd-threaded.mjs"];                // ビルド時に一覧へ置き換わる
+
+// 複数スレッドの WASM には COOP/COEP ヘッダーが必要だが、GitHub Pages では設定できないため、ここで付け足す。
+// iPhone は 1 スレッドで合格しているので、動作条件を変えないよう対象から外す。
+const ISOLATE = !/iPhone|iPad|iPod/.test(navigator.userAgent);
+function isolate(res) {
+  if (!ISOLATE || !res.ok) return res;
+  const h = new Headers(res.headers);
+  h.set("Cross-Origin-Opener-Policy", "same-origin");
+  h.set("Cross-Origin-Embedder-Policy", "require-corp");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
 
 self.addEventListener("install", (e) => {
   // cache: "reload" で HTTP キャッシュを避け、必ず新しい版を保存する
@@ -15,5 +26,5 @@ self.addEventListener("activate", (e) => {
 });
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET" || new URL(e.request.url).origin !== location.origin) return;
-  e.respondWith(caches.open(SHELL).then((c) => c.match(e.request, { ignoreSearch: true })).then((hit) => hit || fetch(e.request)));
+  e.respondWith(caches.open(SHELL).then((c) => c.match(e.request, { ignoreSearch: true })).then((hit) => hit ? isolate(hit) : fetch(e.request)));
 });
