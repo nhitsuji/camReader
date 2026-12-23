@@ -13,7 +13,19 @@ const BASE = new URL("./", location.href).href;
 const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
 // iOS は独自の navigator.standalone、それ以外は display-mode で判定する
 const IS_PWA = matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone === true;
-const BOOT_OFFLINE = !navigator.onLine;
+/**
+ * 実際に通信できるかを確かめる。navigator.onLine は端末の自己申告で、実態と食い違うことがあるため頼らない。
+ * 対象は Service Worker が保存していない小さなファイルなので、圏外なら必ず失敗する。
+ */
+async function isOffline(): Promise<boolean> {
+  try {
+    const r = await fetch(`${BASE}assets/MODEL_LICENSES.md?t=${Date.now()}`, { method: "GET", cache: "no-store", signal: AbortSignal.timeout(4000) });
+    return !r.ok;
+  } catch { return true; }
+}
+let bootOffline: boolean | null = null; // 起動直後の確認結果。null は確認中
+let nowOffline = !navigator.onLine;     // 直近の確認結果
+const bootProbe = isOffline().then((v) => { bootOffline = nowOffline = v; renderEnv(); });
 const LIMIT_MS = IS_IOS ? 3000 : 1500;
 const VERSION = 2; // 計測方式の版。測り方を変えたら上げ、古い記録と混ぜずに集計する
 
@@ -272,7 +284,7 @@ async function readOnce(batch: number, label: string): Promise<RunRecord> {
   const src = ui.source.value;
   const base = {
     ver: VERSION, batch, source: src, detMs: 0, recMs: 0, ocrMs: 0, speakMs: null, lines: 0, score: 0, match: null, sharp: 0,
-    bootOffline: BOOT_OFFLINE, offline: !navigator.onLine,
+    bootOffline: bootOffline ?? !navigator.onLine, offline: nowOffline,
   };
   const t0 = performance.now();
   try {
@@ -338,8 +350,11 @@ ui.read.onclick = async () => {
   say("読み取り中です。動かさないでください。");
   speechSynthesis.cancel();
   const r = await readOnce(0, "");
+  // 通信の確認は、測定時間に影響しないよう読み取りの後に行う
+  await bootProbe;
+  r.bootOffline = bootOffline!; r.offline = nowOffline = await isOffline();
   log.runs.push(r); saveLog();
-  say(brief(r));
+  say(`${brief(r)}${r.offline ? "（圏外）" : ""}`);
   setBusy(false);
 };
 
@@ -403,7 +418,7 @@ function envInfo(): [string, string][] {
     ["使用カメラ", t ? `${t.label || "名称なし"} ${s?.width ?? "?"}×${s?.height ?? "?"}` : camError ? `起動失敗（${camError}）` : "未使用"],
     ["検出の長辺", `${ui.side.value}px`],
     ["音声出力", ui.output.value === "app" ? "アプリが話す" : "スクリーンリーダーに任せる"],
-    ["起動時の通信", BOOT_OFFLINE ? "圏外" : "接続あり"],
+    ["起動時の通信", bootOffline === null ? "確認中" : bootOffline ? "圏外" : "接続あり"],
     ["ブラウザ", navigator.userAgent],
   ];
 }
@@ -433,6 +448,11 @@ function report(): string {
   // 認識だけなら行数や行の長さの変化と切り分けられる
   const series = [...groups].filter(([, v]) => v[0]!.batch > 0).map(([k, v]) =>
     `- 推移 ${k}（行数/検出ms/認識ms）: ${v.map((r) => (r.ok ? `${r.lines}/${f(r.detMs)}/${f(r.recMs)}` : "失敗")).join(", ")}`);
+  // 単発は 1 回ずつ通信状態を示し、機内モードの判定の根拠を確かめられるようにする
+  const net = (v: boolean) => (v ? "圏外" : "接続");
+  const singles = log.runs.filter((r) => !r.batch).map((r) =>
+    `${r.source}/${r.ok ? `${r.lines}行/${f(r.ocrMs)}ms` : "失敗"}/起動時${net(r.bootOffline)}/読取時${net(r.offline)}`);
+  if (singles.length) series.push(`- 単発の内訳: ${singles.join(", ")}`);
   const errors = [...new Set(log.runs.flatMap((r) => (r.error ? [r.error] : [])))];
   return [
     `## 段階0 測定結果（${new Date().toLocaleString("ja-JP")}）`, "",
