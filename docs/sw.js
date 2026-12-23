@@ -1,6 +1,6 @@
 // オフライン起動用の Service Worker。
 // 画面の部品だけを扱う。大きなモデルは worker.ts が別のキャッシュ（reader-assets-*）で管理する。
-const SHELL = "reader-shell-fe74633ca842"; // ビルド時に内容のハッシュへ置き換わる
+const SHELL = "reader-shell-50ce0b46b0d1"; // ビルド時に内容のハッシュへ置き換わる
 const FILES = ["./","./main.js","./worker.js","./manifest.webmanifest","./icon-192.png","./assets/sample-doc.png","./assets/sample-digits.png","./ort-1.20.1/ort.wasm.min.mjs","./ort-1.20.1/ort-wasm-simd-threaded.mjs","./ort-1.31.1/ort.wasm.min.mjs","./ort-1.31.1/ort-wasm-simd-threaded.mjs"];                // ビルド時に一覧へ置き換わる
 
 // 複数スレッドの WASM には COOP/COEP ヘッダーが必要だが、GitHub Pages では設定できないため、ここで付け足す。

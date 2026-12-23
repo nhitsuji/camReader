@@ -84,5 +84,7 @@ test("判定: 未測定・合格・不合格", () => {
   assert.equal(states({ ...good, runs: good.runs.slice(1) })[0], "不合格");               // 29 回
   assert.equal(states({ ...good, runs: [run({ speakMs: null }), ...good.runs.slice(1)] })[1], "不合格"); // 無音が 1 回
   assert.equal(states({ ...good, runs: [...good.runs, run({ batch: 2 })] })[0], "合格");         // 後から中断しても完走分を採用
+  // 中央値が速くても、95% が遅ければ不合格
+  assert.equal(states({ ...good, runs: good.runs.map((r, i) => (i < 3 ? run({ speakMs: 3100 }) : r)) })[1], "不合格");
   assert.equal(states({ ...good, resumes: [{ result: "failed", ms: 1 }] })[2], "不合格");
 });

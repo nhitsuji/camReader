@@ -26,7 +26,7 @@ async function isOffline(): Promise<boolean> {
 let bootOffline: boolean | null = null; // 起動直後の確認結果。null は確認中
 let nowOffline = !navigator.onLine;     // 直近の確認結果
 const bootProbe = isOffline().then((v) => { bootOffline = nowOffline = v; renderEnv(); });
-const LIMIT_MS = IS_IOS ? 3000 : 1500;
+const LIMIT_MS = 3000; // 両機種共通
 const CAN_THREAD = self.crossOriginIsolated === true; // 複数スレッドを使える状態か
 const VERSION = 2; // 計測方式の版。測り方を変えたら上げ、古い記録と混ぜずに集計する
 
@@ -166,8 +166,13 @@ async function checkResume(): Promise<void> {
   checking = true;
   const t0 = performance.now();
   let result: ResumeRecord["result"] = "failed";
+  const track = stream.getVideoTracks()[0];
+  const was = `${track?.readyState === "live" ? "接続中" : "切断"}${track?.muted ? "・映像休止" : ""}${ui.video.paused ? "・再生停止" : ""}`;
   try {
-    if (await framesFlow(2500)) result = "natural";
+    // カメラは生きていて再生だけが止まっている場合は、再開を促すだけで済む。応答を待つと固まりうるので待たない
+    if (ui.video.paused) ui.video.play().catch(() => {});
+    // カメラが切断済みなら自然には戻らないため、待たずに再接続する
+    if (track?.readyState === "live" && await framesFlow(2500)) result = "natural";
     else {
       say("カメラの映像が止まったため、再接続しています。");
       await openCamera();
@@ -176,7 +181,7 @@ async function checkResume(): Promise<void> {
   } catch { /* 許可の取り消しなど。failed として記録する */ }
   checking = false;
   if (document.hidden) return; // 確認中に再び隠れた場合は、正しく測れていないため捨てる
-  log.resumes.push({ result, ms: Math.round(performance.now() - t0) });
+  log.resumes.push({ result, was, ms: Math.round(performance.now() - t0) });
   saveLog();
   say({ natural: "カメラが復帰しました。", restarted: "カメラを再接続しました。", failed: "カメラを復帰できませんでした。もう一度「開始」を押してください。" }[result]);
   if (result === "failed") { ui.start.disabled = false; }
@@ -528,6 +533,8 @@ function report(): string {
   const singles = log.runs.filter((r) => !r.batch).map((r) =>
     `${r.source}/${r.ok ? `${r.lines}行/${f(r.ocrMs)}ms` : "失敗"}/起動時${net(r.bootOffline)}/読取時${net(r.offline)}`);
   if (singles.length) series.push(`- 単発の内訳: ${singles.join(", ")}`);
+  if (log.resumes.length) series.push(`- 復帰の内訳: ${log.resumes.map((r) =>
+    `${{ natural: "自然", restarted: "再接続", failed: "失敗" }[r.result]}/${r.ms}ms${r.was ? `/${r.was}` : ""}`).join(", ")}`);
   const cmp = store.get<Trial[]>(`compare:${mode}`, []);
   if (cmp.length) series.push("", "| 設定の比較（内蔵画像7行） | 1行目まで ms | 検出 ms | 全体 ms | 一致率% |", "|---|---|---|---|---|",
     ...cmp.map((t) => `| ${t.name} | ${f(t.first)} | ${f(t.det)} | ${f(t.total)} | ${f(t.match * 100)} |`), "");

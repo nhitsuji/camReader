@@ -281,7 +281,7 @@ export interface RunRecord {
   cfg?: string;           // スレッド数と検出の長辺。設定の違う記録を混ぜずに集計する
   error?: string;
 }
-export interface ResumeRecord { result: "natural" | "restarted" | "failed"; ms: number }
+export interface ResumeRecord { result: "natural" | "restarted" | "failed"; ms: number; was?: string } // was: 戻った直後の映像の状態
 export interface CrashRecord { kind: "crash" | "background"; where: string; batch: number }
 export interface Log { runs: RunRecord[]; resumes: ResumeRecord[]; crashes: CrashRecord[] }
 export const emptyLog = (): Log => ({ runs: [], resumes: [], crashes: [] });
@@ -329,10 +329,11 @@ export function judge(log: Log, limitMs: number): Verdict[] {
       detail: `成功 ${okRuns}/${BATCH_SIZE}、文字なし ${empty}回、強制再読み込み ${crashed}回`,
     },
     {
-      name: `読み上げ開始 ${limitMs / 1000}秒以内`,
+      name: `読み上げ開始 95%が${limitMs / 1000}秒以内`,
       // 無音のまま終わった回が 1 回でもあれば、速さにかかわらず不合格とする
-      state: !batch.length ? "未測定" : p50 !== null && p50 <= limitMs && !silent ? "合格" : "不合格",
-      detail: `中央値 ${sec(p50)}、95% ${sec(p95)}、無音 ${silent}回`,
+      // 遅い回も利用者は体験するため、中央値ではなく 95% で判定する
+      state: !batch.length ? "未測定" : p95 !== null && p95 <= limitMs && !silent ? "合格" : "不合格",
+      detail: `中央値 ${sec(p50)}（目標1.5秒）、95% ${sec(p95)}、無音 ${silent}回`,
     },
     {
       name: "他アプリから戻った後のカメラ復帰",
