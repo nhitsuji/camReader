@@ -2,7 +2,7 @@
 // main.ts : 画面・カメラ・音声・記録のアダプターと、それらの組み立て
 // ============================================================
 import {
-  BATCH_SIZE, classifyExit, emptyLog, judge, matchRate, quantile, toRows, toSpeech, UNSURE,
+  BATCH_SIZE, classifyExit, emptyLog, judge, matchRate, NO_TEXT, quantile, toSpeech, UNSURE,
   type Journal, type Log, type ResumeRecord, type RgbaImage, type RunRecord, type TextRow,
 } from "./core.ts";
 import type { FromWorker, ToWorker } from "./worker.ts";
@@ -15,6 +15,7 @@ const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
 const IS_PWA = matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone === true;
 const BOOT_OFFLINE = !navigator.onLine;
 const LIMIT_MS = IS_IOS ? 3000 : 1500;
+const VERSION = 2; // 計測方式の版。測り方を変えたら上げ、古い記録と混ぜずに集計する
 
 /** 内蔵画像と、その正解 */
 const SAMPLES: Record<string, { file: string; expected: string }> = {
@@ -77,7 +78,7 @@ addEventListener("pagehide", unmark);
 
 let worker: Worker | null = null;
 let seq = 0;
-const waiting = new Map<number, { ok: (m: Extract<FromWorker, { type: "result" }>) => void; ng: (e: Error) => void }>();
+const waiting = new Map<number, { row: (r: TextRow) => void; ok: (m: Extract<FromWorker, { type: "result" }>) => void; ng: (e: Error) => void }>();
 let loadMs: number | null = null;
 
 function loadOcr(): Promise<void> {
@@ -90,6 +91,7 @@ function loadOcr(): Promise<void> {
         const mb = (n: number) => (n / 1048576).toFixed(0);
         say(`${m.label}を取得中 ${mb(m.loaded)}${m.total >= m.loaded ? `/${mb(m.total)}` : ""}MB`);
       } else if (m.type === "ready") { loadMs = m.loadMs; ok(); }
+      else if (m.type === "row") waiting.get(m.id)?.row(m.row);
       else if (m.type === "result") { waiting.get(m.id)?.ok(m); waiting.delete(m.id); }
       else if (m.id === null) ng(new Error(m.message));
       else { waiting.get(m.id)?.ng(new Error(m.message)); waiting.delete(m.id); }
@@ -98,11 +100,11 @@ function loadOcr(): Promise<void> {
   });
 }
 
-function recognize(image: RgbaImage): Promise<Extract<FromWorker, { type: "result" }>> {
+function recognize(image: RgbaImage, row: (r: TextRow) => void): Promise<Extract<FromWorker, { type: "result" }>> {
   const id = ++seq;
   return new Promise((ok, ng) => {
     const timer = setTimeout(() => { waiting.delete(id); ng(new Error("OCR が 60 秒以内に終わりませんでした")); }, 60_000);
-    waiting.set(id, { ok: (m) => { clearTimeout(timer); ok(m); }, ng: (e) => { clearTimeout(timer); ng(e); } });
+    waiting.set(id, { row, ok: (m) => { clearTimeout(timer); ok(m); }, ng: (e) => { clearTimeout(timer); ng(e); } });
     // 画素データは複製せず所有権ごと渡し、メモリの重複を避ける
     worker!.postMessage({ type: "ocr", id, image, maxSide: Number(ui.side.value) } satisfies ToWorker, [image.data.buffer]);
   });
@@ -219,23 +221,39 @@ function speak(text: string): Promise<number | null> {
   });
 }
 
-/** 出力。スクリーンリーダーに任せる場合は通知領域を書き換えるだけにし、声の重なりを防ぐ */
-async function output(lines: string[], short: boolean): Promise<number | null> {
-  if (ui.output.value === "reader") {
-    ui.live.textContent = "";
-    await sleep(50); // 同じ文が続いても変化として検知されるよう、いったん空にする
-    ui.live.textContent = lines.join("\n");
-    return performance.now(); // 実際の発声時刻は Web から取得できないため、通知した時刻で代用する
+/**
+ * 届いた行から順に読み上げる出力。認識が続いている間も話し始められる。
+ * short は連続測定用で、1 回あたりの時間を短くするため 1 行目の冒頭だけを読む。
+ */
+class Reading {
+  first: number | null = null;                     // 最初の発声時刻
+  private chain: Promise<void> = Promise.resolve(); // 前の行を読み終えてから次を読む
+  private count = 0;
+  constructor(private short: boolean) {}
+
+  push(line: string) {
+    const i = this.count++;
+    // スクリーンリーダーには最後にまとめて渡す。行ごとに通知すると、前の行の読み上げが打ち切られるため
+    if (ui.output.value === "reader" || (this.short && i > 0)) return;
+    const text = this.short ? [...line].slice(0, 12).join("") : line;
+    this.chain = this.chain.then(async () => {
+      if (aborted) return;
+      const t = await speak(text);
+      if (i === 0) this.first = t;
+    });
   }
-  // 連続測定では、1 回あたりの時間を短くするため冒頭だけを読む
-  if (short) return speak([...lines[0]!].slice(0, 12).join(""));
-  let first: number | null = null;
-  for (const [i, l] of lines.entries()) {
-    if (aborted) break;
-    const t = await speak(l);
-    if (i === 0) first = t;
+
+  async finish(all: string[]): Promise<number | null> {
+    if (!this.count) this.push(NO_TEXT);
+    if (ui.output.value === "reader" && !aborted) {
+      ui.live.textContent = "";
+      await sleep(50); // 同じ文が続いても変化として検知されるよう、いったん空にする
+      ui.live.textContent = (all.length ? all : [NO_TEXT]).join("\n");
+      return performance.now(); // 実際の発声時刻は Web から取得できないため、通知した時刻で代用する
+    }
+    await this.chain;
+    return this.first;
   }
-  return first;
 }
 
 // ---------- 読み取りの流れ ----------
@@ -252,7 +270,7 @@ function setBusy(b: boolean) {
 async function readOnce(batch: number, label: string): Promise<RunRecord> {
   const src = ui.source.value;
   const base = {
-    batch, source: src, detMs: 0, recMs: 0, ocrMs: 0, speakMs: null, lines: 0, score: 0, match: null, sharp: 0,
+    ver: VERSION, batch, source: src, detMs: 0, recMs: 0, ocrMs: 0, speakMs: null, lines: 0, score: 0, match: null, sharp: 0,
     bootOffline: BOOT_OFFLINE, offline: !navigator.onLine,
   };
   const t0 = performance.now();
@@ -261,12 +279,13 @@ async function readOnce(batch: number, label: string): Promise<RunRecord> {
     const img = await grab();
     const sharp = sharpness(img);
     mark(`${label}文字認識`, batch);
-    const r = await recognize(img);
+    const reading = new Reading(batch > 0);
+    const r = await recognize(img, (row) => reading.push(toSpeech(row)));
     const ocrMs = performance.now() - t0;
-    const rows = toRows(r.boxes);
+    const rows = r.rows;
     renderRows(rows);
     mark(`${label}読み上げ`, batch);
-    const begun = aborted ? null : await output(toSpeech(rows), batch > 0);
+    const begun = await reading.finish(rows.map(toSpeech));
     const text = rows.map((x) => x.text).join("");
     const sample = SAMPLES[src];
     return {
@@ -354,7 +373,7 @@ async function keepAwake(): Promise<void> { try { await navigator.wakeLock?.requ
 // ---------- 表示と報告 ----------
 
 function renderRows(rows: TextRow[]) {
-  ui.result.replaceChildren(...(rows.length ? rows : [{ text: "文字が見つかりませんでした。", score: 1 }]).map((r) => {
+  ui.result.replaceChildren(...(rows.length ? rows : [{ text: NO_TEXT, score: 1 }]).map((r) => {
     const li = document.createElement("li");
     li.textContent = r.text; // textContent のみを使い、読み取った文字列を HTML として解釈させない
     if (r.score < UNSURE) { const s = document.createElement("strong"); s.textContent = `不確か ${(r.score * 100).toFixed(0)}% `; li.prepend(s); }
@@ -376,6 +395,7 @@ function renderVerdict() {
 function envInfo(): [string, string][] {
   const t = stream?.getVideoTracks()[0], s = t?.getSettings();
   return [
+    ["計測方式の版", String(VERSION)],
     ["表示形態", IS_PWA ? "ホーム画面のPWA" : "ブラウザのタブ"],
     ["実行環境", `onnxruntime-web ${ui.runtime.value}（WASM、1スレッド）`],
     ["モデル読み込み", loadMs === null ? "未実施" : `${(loadMs / 1000).toFixed(1)}秒`],
@@ -398,14 +418,15 @@ function renderEnv() {
 function report(): string {
   const f = (v: number | null, d = 0) => (v === null ? "–" : v.toFixed(d));
   const groups = new Map<string, RunRecord[]>();
-  for (const r of log.runs) { const k = `${r.batch ? `連続${r.batch}` : "単発"} / ${r.source}`; groups.set(k, [...(groups.get(k) ?? []), r]); }
+  for (const r of log.runs) { const k = `${r.batch ? `連続${r.batch}` : "単発"} / ${r.source} / 版${r.ver ?? 1}`; groups.set(k, [...(groups.get(k) ?? []), r]); }
   const rows = [...groups].map(([k, v]) => {
     const ok = v.filter((r) => r.ok), q = (g: (r: RunRecord) => number) => f(quantile(ok.map(g), 0.5));
     const sp = ok.flatMap((r) => (r.speakMs === null ? [] : [r.speakMs]));
     const m = ok.flatMap((r) => (r.match === null ? [] : [r.match * 100]));
     // 後半で遅くなっていれば、発熱やメモリ圧迫を疑う手がかりになる
     const head = f(quantile(ok.slice(0, 5).map((r) => r.ocrMs), 0.5)), tail = f(quantile(ok.slice(-5).map((r) => r.ocrMs), 0.5));
-    return `| ${k} | ${ok.length}/${v.length} | ${q((r) => r.detMs)} | ${q((r) => r.recMs)} | ${f(quantile(sp, 0.5))} / ${f(quantile(sp, 0.95))} | ${head}→${tail} | ${f(quantile(m, 0.5))} | ${q((r) => r.sharp)} |`;
+    const n = ok.map((r) => r.lines);
+    return `| ${k} | ${ok.length}/${v.length} | ${f(quantile(n, 0.5))}（${n.length ? Math.min(...n) : 0}–${Math.max(0, ...n)}） | ${q((r) => r.detMs)} | ${q((r) => r.recMs)} | ${f(quantile(sp, 0.5))} / ${f(quantile(sp, 0.95))} | ${head}→${tail} | ${f(quantile(m, 0.5))} | ${q((r) => r.sharp)} |`;
   });
   const errors = [...new Set(log.runs.flatMap((r) => (r.error ? [r.error] : [])))];
   return [
@@ -413,7 +434,7 @@ function report(): string {
     ...envInfo().map(([k, v]) => `- ${k}: ${v}`), "",
     "| 項目 | 判定 | 詳細 |", "|---|---|---|",
     ...judge(log, LIMIT_MS).map((v) => `| ${v.name} | ${v.state} | ${v.detail} |`), "",
-    "| 測定 | 成功 | 検出ms | 認識ms | 発声まで 中央/95% ms | OCR 最初5回→最後5回 ms | 一致率% | 鮮明さ |", "|---|---|---|---|---|---|---|---|", ...rows, "",
+    "| 測定 | 完走 | 行数 中央（最小–最大） | 検出ms | 認識ms | 発声まで 中央/95% ms | OCR 最初5回→最後5回 ms | 一致率% | 鮮明さ |", "|---|---|---|---|---|---|---|---|---|", ...rows, "",
     ...log.crashes.map((c) => `- ${c.kind === "crash" ? "強制再読み込み" : "裏での終了"}: ${c.where}`),
     ...errors.map((e) => `- エラー: ${e}`),
   ].join("\n");

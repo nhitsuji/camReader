@@ -2,8 +2,8 @@
 // worker.ts : OCR アダプター。画面を固めないよう Web Worker 内で推論する
 // ============================================================
 import {
-  ctcDecode, dbPostprocess, detInputSize, fullRect, readingRect, recWidths, sampleToTensor,
-  type RgbaImage, type TextBox,
+  ctcDecode, dbPostprocess, detInputSize, fullRect, groupRows, joinRow, readingRect, recWidths, sampleToTensor,
+  type RgbaImage, type TextRow,
 } from "./core.ts";
 
 // ONNX Runtime は版を切り替えて比較するため、実行時に動的 import する。必要な型だけを定義する
@@ -24,7 +24,8 @@ export type ToWorker =
 export type FromWorker =
   | { type: "progress"; loaded: number; total: number; label: string }
   | { type: "ready"; loadMs: number }
-  | { type: "result"; id: number; boxes: TextBox[]; detMs: number; recMs: number }
+  | { type: "row"; id: number; row: TextRow } // 1 行読めるたびに届く
+  | { type: "result"; id: number; rows: TextRow[]; detMs: number; recMs: number }
   | { type: "error"; id: number | null; message: string };
 
 /** モデルなど大きなファイルの保存先。中身を差し替えるときは末尾の番号を上げる */
@@ -87,16 +88,21 @@ async function ocr(id: number, image: RgbaImage, maxSide: number): Promise<void>
   const rects = await run(det, sampleToTensor(image, fullRect(image.width, image.height), w, h), [1, 3, h, w],
     (o) => dbPostprocess(o.data, w, h, image.width, image.height));
   const t1 = performance.now();
-  const boxes: TextBox[] = [];
+  const rows: TextRow[] = [];
   // 検出が終わってから 1 領域ずつ認識する。まとめて処理するより遅いが、メモリの最大値は小さい
-  for (const rect of rects) {
-    const r = readingRect(rect);
-    const { content, tensor } = recWidths(r);
-    const got = await run(rec, sampleToTensor(image, r, content, 48, tensor), [1, 3, 48, tensor],
-      (o) => ctcDecode(o.data, o.dims[1]!, o.dims[2]!, dict));
-    if (got.score >= 0.5) boxes.push({ rect, ...got }); // 公式系実装と同じ下限で雑音を捨てる
+  // 上の行から順に認識し、1 行読めた時点で画面側へ渡す（読み上げを早く始めるため）
+  for (const line of groupRows(rects)) {
+    const parts: TextRow[] = [];
+    for (const rect of line) {
+      const r = readingRect(rect);
+      const { content, tensor } = recWidths(r);
+      parts.push(await run(rec, sampleToTensor(image, r, content, 48, tensor), [1, 3, 48, tensor],
+        (o) => ctcDecode(o.data, o.dims[1]!, o.dims[2]!, dict)));
+    }
+    const row = joinRow(parts);
+    if (row) { rows.push(row); post({ type: "row", id, row }); }
   }
-  post({ type: "result", id, boxes, detMs: t1 - t0, recMs: performance.now() - t1 });
+  post({ type: "result", id, rows, detMs: t1 - t0, recMs: performance.now() - t1 });
 }
 
 self.onmessage = async (e: MessageEvent<ToWorker>) => {

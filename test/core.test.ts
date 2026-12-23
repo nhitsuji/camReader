@@ -48,15 +48,20 @@ test("CTC: 空白を挟む同一文字は残し、連続は 1 つにまとめる
 });
 
 test("傾いた画像でも同じ高さの領域を 1 行にまとめ、上から並べる", () => {
-  const th = .06, at = (x: number, y: number, text: string, score = 1): c.TextBox =>
-    ({ text, score, rect: { cx: x * Math.cos(th) - y * Math.sin(th), cy: x * Math.sin(th) + y * Math.cos(th), w: 200, h: 30, ux: Math.cos(th), uy: Math.sin(th) } });
-  assert.deepEqual(c.toRows([at(900, 100, "右", .7), at(100, 160, "下"), at(100, 100, "左")]),
-    [{ text: "左 右", score: .7 }, { text: "下", score: 1 }]);
+  const th = .06, at = (x: number, y: number, w: number): c.RotRect =>
+    ({ cx: x * Math.cos(th) - y * Math.sin(th), cy: x * Math.sin(th) + y * Math.cos(th), w, h: 30, ux: Math.cos(th), uy: Math.sin(th) });
+  // 幅を目印にして順序を確かめる
+  assert.deepEqual(c.groupRows([at(900, 100, 203), at(100, 160, 201), at(100, 100, 202)]).map((r) => r.map((q) => q.w)), [[202, 203], [201]]);
+  assert.deepEqual(c.groupRows([]), []);
+});
+
+test("行の結合: 雑音を除き、最も低い自信度を採用する", () => {
+  assert.deepEqual(c.joinRow([{ text: "左", score: 1 }, { text: "雑", score: .3 }, { text: "右", score: .7 }]), { text: "左 右", score: .7 });
+  assert.equal(c.joinRow([{ text: " ", score: 1 }]), null);
 });
 
 test("不確かな行は断定しない", () => {
-  assert.deepEqual(c.toSpeech([{ text: "128", score: .6 }, { text: "82", score: .99 }]), ["不確かです。128", "82"]);
-  assert.equal(c.toSpeech([]).length, 1);
+  assert.equal(c.toSpeech({ text: "128", score: .6 }), "不確かです。128"); assert.equal(c.toSpeech({ text: "82", score: .99 }), "82");
 });
 
 test("一致率", () => {
@@ -75,6 +80,7 @@ test("判定: 未測定・合格・不合格", () => {
   const good: c.Log = { runs: [...Array.from({ length: 30 }, () => run({})), run({ batch: 0, bootOffline: true, offline: true })], resumes: Array.from({ length: 10 }, () => ({ result: "natural" as const, ms: 1 })), crashes: [] };
   assert.deepEqual(states(good), ["合格", "合格", "合格", "合格"]);
   assert.equal(states({ ...good, crashes: [{ kind: "crash", where: "", batch: 1 }] })[0], "不合格");
+  assert.equal(states({ ...good, runs: [run({ lines: 0 }), ...good.runs.slice(1)] })[0], "不合格");   // 文字なしが 1 回
   assert.equal(states({ ...good, runs: good.runs.slice(1) })[0], "不合格");               // 29 回
   assert.equal(states({ ...good, runs: [run({ speakMs: null }), ...good.runs.slice(1)] })[1], "不合格"); // 無音が 1 回
   assert.equal(states({ ...good, runs: [...good.runs, run({ batch: 2 })] })[0], "合格");         // 後から中断しても完走分を採用

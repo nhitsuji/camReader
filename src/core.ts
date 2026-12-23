@@ -13,9 +13,6 @@ export interface RotRect {
   ux: number; uy: number; // u の成分（v は (-uy, ux)）
 }
 
-/** 認識した 1 領域 */
-export interface TextBox { rect: RotRect; text: string; score: number }
-
 /** 読み上げの単位となる 1 行 */
 export interface TextRow { text: string; score: number }
 
@@ -214,41 +211,42 @@ export function ctcDecode(p: Float32Array, steps: number, classes: number, dict:
   return { text, score: count ? total / count : 0 };
 }
 
-/** 領域を上から下、左から右の順に並べ、同じ高さのものを 1 行にまとめる */
-export function toRows(boxes: TextBox[]): TextRow[] {
-  const items = boxes.filter((b) => b.text.trim() !== "");
-  if (!items.length) return [];
+/** 領域を上から下、左から右の順に並べ、同じ高さのものを 1 行にまとめる（認識の前に行う） */
+export function groupRows(rects: RotRect[]): RotRect[][] {
   // 画像全体の傾きを補正する。幅の広い領域ほど向きが信頼できるため、幅で重み付けする
   let ax = 0, ay = 0;
-  for (const { rect: r } of items) if (r.w > r.h) { ax += r.ux * r.w; ay += r.uy * r.w; }
+  for (const r of rects) if (r.w > r.h) { ax += r.ux * r.w; ay += r.uy * r.w; }
   const n = Math.hypot(ax, ay) || 1;
   const cos = ax ? ax / n : 1, sin = ay / n;
-  const pos = items
-    .map((b) => ({ b, x: b.rect.cx * cos + b.rect.cy * sin, y: -b.rect.cx * sin + b.rect.cy * cos }))
+  const pos = rects
+    .map((r) => ({ r, x: r.cx * cos + r.cy * sin, y: -r.cx * sin + r.cy * cos }))
     .sort((p, q) => p.y - q.y);
   const rows: (typeof pos)[] = [];
   for (const p of pos) {
     const row = rows[rows.length - 1];
     const head = row?.[0];
     // 中心の高さの差が、低い方の文字高の半分未満なら同じ行とみなす
-    if (row && head && Math.abs(p.y - head.y) < Math.min(p.b.rect.h, head.b.rect.h) * 0.5) row.push(p);
+    if (row && head && Math.abs(p.y - head.y) < Math.min(p.r.h, head.r.h) * 0.5) row.push(p);
     else rows.push([p]);
   }
-  return rows.map((row) => {
-    row.sort((p, q) => p.x - q.x);
-    // 1 か所でも不確かなら行全体を不確かとして扱えるよう、最小値を採用する
-    return { text: row.map((p) => p.b.text.trim()).join(" "), score: Math.min(...row.map((p) => p.b.score)) };
-  });
+  return rows.map((row) => row.sort((p, q) => p.x - q.x).map((p) => p.r));
+}
+
+/** 1 行分の認識結果をつなぐ。読める文字がなければ null */
+export function joinRow(parts: TextRow[]): TextRow | null {
+  // 自信の低すぎる結果は雑音として捨てる（公式系実装と同じ下限）
+  const ok = parts.filter((p) => p.text.trim() !== "" && p.score >= 0.5);
+  if (!ok.length) return null;
+  // 1 か所でも不確かなら行全体を不確かとして扱えるよう、最小値を採用する
+  return { text: ok.map((p) => p.text.trim()).join(" "), score: Math.min(...ok.map((p) => p.score)) };
 }
 
 /** この値を下回る行は、断定せず「不確か」と前置きして読む（仮の閾値） */
 export const UNSURE = 0.85;
 
 /** 読み上げ文の組み立て */
-export function toSpeech(rows: TextRow[]): string[] {
-  if (!rows.length) return ["文字が見つかりませんでした。"];
-  return rows.map((r) => (r.score < UNSURE ? `不確かです。${r.text}` : r.text));
-}
+export const toSpeech = (r: TextRow): string => (r.score < UNSURE ? `不確かです。${r.text}` : r.text);
+export const NO_TEXT = "文字が見つかりませんでした。";
 
 /** 文字の一致率（編集距離から算出。空白は無視） */
 export function matchRate(expected: string, actual: string): number {
@@ -279,6 +277,7 @@ export interface RunRecord {
   sharp: number;          // 鮮明さの目安。ピンぼけの比較に使う
   bootOffline: boolean;   // 圏外の状態でアプリを起動したか
   offline: boolean;       // 読み取り時に圏外だったか
+  ver?: number;           // 計測方式の版。1（省略）: 全行の認識後に発声、2: 1 行目の認識後に発声
   error?: string;
 }
 export interface ResumeRecord { result: "natural" | "restarted" | "failed"; ms: number }
@@ -312,7 +311,8 @@ export function judge(log: Log, limitMs: number): Verdict[] {
   const ids = [...new Set(log.runs.map((r) => r.batch).filter((b) => b > 0))].sort((a, b) => b - a);
   const last = ids.find((b) => log.runs.filter((r) => r.batch === b).length >= BATCH_SIZE) ?? ids[0] ?? 0;
   const batch = last ? log.runs.filter((r) => r.batch === last) : [];
-  const okRuns = batch.filter((r) => r.ok).length;
+  const okRuns = batch.filter((r) => r.ok && r.lines > 0).length; // 文字を読めて初めて成功とする
+  const empty = batch.filter((r) => r.ok && r.lines === 0).length;
   const crashed = log.crashes.filter((c) => c.kind === "crash").length;
   const speak = batch.flatMap((r) => (r.speakMs === null ? [] : [r.speakMs]));
   const p50 = quantile(speak, 0.5), p95 = quantile(speak, 0.95);
@@ -325,7 +325,7 @@ export function judge(log: Log, limitMs: number): Verdict[] {
     {
       name: `連続${BATCH_SIZE}回の読み取り`,
       state: !last && !crashed ? "未測定" : okRuns === BATCH_SIZE && !crashed ? "合格" : "不合格",
-      detail: `成功 ${okRuns}/${BATCH_SIZE}、強制再読み込み ${crashed}回`,
+      detail: `成功 ${okRuns}/${BATCH_SIZE}、文字なし ${empty}回、強制再読み込み ${crashed}回`,
     },
     {
       name: `読み上げ開始 ${limitMs / 1000}秒以内`,
@@ -340,8 +340,8 @@ export function judge(log: Log, limitMs: number): Verdict[] {
     },
     {
       name: "機内モードでの起動と読み取り",
-      state: !off.length ? "未測定" : off.some((r) => r.ok) ? "合格" : "不合格",
-      detail: `${off.filter((r) => r.ok).length}/${off.length}回`,
+      state: !off.length ? "未測定" : off.some((r) => r.ok && r.lines > 0) ? "合格" : "不合格",
+      detail: `${off.filter((r) => r.ok && r.lines > 0).length}/${off.length}回`,
     },
   ];
 }
